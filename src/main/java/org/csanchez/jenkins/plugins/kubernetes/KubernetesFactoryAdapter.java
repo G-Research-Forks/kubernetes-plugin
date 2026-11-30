@@ -2,10 +2,12 @@ package org.csanchez.jenkins.plugins.kubernetes;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.logging.Level.FINE;
+import static java.util.logging.Level.WARNING;
 
 import com.cloudbees.plugins.credentials.CredentialsMatchers;
 import com.cloudbees.plugins.credentials.CredentialsProvider;
 import com.cloudbees.plugins.credentials.common.StandardCredentials;
+import com.google.common.base.Suppliers;
 import edu.umd.cs.findbugs.annotations.CheckForNull;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import hudson.ProxyConfiguration;
@@ -21,13 +23,18 @@ import java.util.Base64;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 import java.util.logging.Logger;
 import jenkins.authentication.tokens.api.AuthenticationTokens;
 import jenkins.model.Jenkins;
+import jenkins.util.SystemProperties;
 import org.apache.commons.lang.StringUtils;
 import org.jenkinsci.plugins.kubernetes.auth.KubernetesAuth;
 import org.jenkinsci.plugins.kubernetes.auth.KubernetesAuthConfig;
 import org.jenkinsci.plugins.kubernetes.auth.KubernetesAuthException;
+import org.jenkinsci.plugins.kubernetes.auth.impl.KubernetesAuthToken;
 import org.kohsuke.accmod.Restricted;
 import org.kohsuke.accmod.restrictions.NoExternalUse;
 
@@ -44,6 +51,14 @@ public class KubernetesFactoryAdapter {
 
     private static final int DEFAULT_CONNECT_TIMEOUT = 5;
     private static final int DEFAULT_READ_TIMEOUT = 15;
+
+    /**
+     * How long a token obtained from the credential is reused before asking the credential again. Rotated service
+     * account tokens are replaced well before the old one expires, so a short cache is safe and avoids resolving the
+     * token (which may involve a remote call, e.g. Google OAuth) on every request.
+     */
+    static long TOKEN_CACHE_MILLIS = SystemProperties.getLong(
+            KubernetesFactoryAdapter.class.getName() + ".tokenCacheMillis", TimeUnit.MINUTES.toMillis(1));
 
     private final String serviceAddress;
     private final String namespace;
@@ -181,10 +196,22 @@ public class KubernetesFactoryAdapter {
         }
 
         if (auth != null) {
-            builder =
-                    auth.decorate(builder, new KubernetesAuthConfig(builder.getMasterUrl(), caCertData, skipTlsVerify));
+            KubernetesAuthConfig authConfig =
+                    new KubernetesAuthConfig(builder.getMasterUrl(), caCertData, skipTlsVerify);
+            builder = auth.decorate(builder, authConfig);
             // If authentication is provided, disable autoconfigure flag to deactivate auto refresh
             builder = builder.withAutoConfigure(false);
+            if (auth instanceof KubernetesAuthToken tokenAuth) {
+                // A static oauthToken is never refreshed by the client, so long-lived clients (e.g. the Reaper pod
+                // watch) would keep using an expired token after the kubelet rotates the service account token.
+                // Resolve the token from the credential instead, cached for a short time.
+                AtomicReference<String> lastToken = new AtomicReference<>(builder.getOauthToken());
+                Supplier<String> token = Suppliers.memoizeWithExpiration(
+                        () -> resolveToken(tokenAuth, authConfig, lastToken),
+                        TOKEN_CACHE_MILLIS,
+                        TimeUnit.MILLISECONDS);
+                builder.withOauthToken(null).withOauthTokenProvider(token::get);
+            }
         }
 
         if (skipTlsVerify) {
@@ -229,6 +256,23 @@ public class KubernetesFactoryAdapter {
             }
         }
         return new KubernetesClientBuilder().withConfig(builder.build()).build();
+    }
+
+    private static String resolveToken(
+            KubernetesAuth auth, KubernetesAuthConfig authConfig, AtomicReference<String> lastToken) {
+        try {
+            String token =
+                    auth.decorate(new ConfigBuilder(Config.empty()), authConfig).getOauthToken();
+            if (StringUtils.isNotBlank(token)) {
+                lastToken.set(token);
+                return token;
+            }
+            LOGGER.log(WARNING, "Kubernetes credential returned an empty token, using the previous one");
+        } catch (KubernetesAuthException | RuntimeException e) {
+            // e.g. Google credentials throw a NullPointerException when the token endpoint is unavailable
+            LOGGER.log(WARNING, "Failed to refresh Kubernetes token, using the previous one", e);
+        }
+        return lastToken.get();
     }
 
     /**
