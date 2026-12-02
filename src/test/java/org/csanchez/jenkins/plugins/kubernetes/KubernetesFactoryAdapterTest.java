@@ -40,13 +40,22 @@ import static org.junit.Assert.assertTrue;
 
 import com.cloudbees.plugins.credentials.CredentialsScope;
 import com.cloudbees.plugins.credentials.SystemCredentialsProvider;
+import com.cloudbees.plugins.credentials.impl.BaseStandardCredentials;
+import edu.umd.cs.findbugs.annotations.NonNull;
 import hudson.ProxyConfiguration;
 import hudson.util.Secret;
+import io.fabric8.kubernetes.api.model.PodListBuilder;
 import io.fabric8.kubernetes.client.Config;
 import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.server.mock.KubernetesMockServer;
+import io.fabric8.mockwebserver.http.RecordedRequest;
+import java.net.InetAddress;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import org.jenkinsci.plugins.kubernetes.auth.KubernetesAuthException;
+import org.jenkinsci.plugins.plaincredentials.StringCredentials;
 import org.jenkinsci.plugins.plaincredentials.impl.StringCredentialsImpl;
 import org.junit.After;
 import org.junit.Before;
@@ -104,6 +113,7 @@ public class KubernetesFactoryAdapterTest {
 
     @After
     public void restoreSystemProperties() {
+        KubernetesFactoryAdapter.TOKEN_CACHE_MILLIS = TimeUnit.MINUTES.toMillis(1);
         for (String key : systemProperties.keySet()) {
             String s = systemProperties.get(key);
             if (s != null) {
@@ -198,7 +208,90 @@ public class KubernetesFactoryAdapterTest {
         assertEquals(PROXY_PASSWORD, client.getConfiguration().getProxyPassword());
         assertFalse(client.getConfiguration().getAutoConfigure());
         assertEquals(KUBERNETES_MASTER_URL, client.getConfiguration().getMasterUrl());
-        assertEquals("sa-token", client.getConfiguration().getOauthToken());
+        assertEquals(
+                "sa-token", client.getConfiguration().getOauthTokenProvider().getToken());
+    }
+
+    /**
+     * Service account tokens mounted in the Jenkins pod are rotated by the kubelet. A long-lived client (e.g. the
+     * one used by the Reaper pod watch) must pick up the rotated token instead of keeping the one read at creation,
+     * otherwise requests and watch reconnects fail with 401 once the original token expires.
+     */
+    @Test
+    public void tokenIsReloadedFromCredentialAfterRotation() throws Exception {
+        KubernetesFactoryAdapter.TOKEN_CACHE_MILLIS = 1;
+        assertEquals(List.of("Bearer old-token", "Bearer new-token"), authorizationHeadersAround("new-token"));
+    }
+
+    /** Tokens are cached so credentials doing remote calls (e.g. Google OAuth) are not hit on every request. */
+    @Test
+    public void tokenIsCachedBetweenRequests() throws Exception {
+        assertEquals(List.of("Bearer old-token", "Bearer old-token"), authorizationHeadersAround("new-token"));
+    }
+
+    @Test
+    public void emptyTokenFallsBackToPreviousToken() throws Exception {
+        KubernetesFactoryAdapter.TOKEN_CACHE_MILLIS = 1;
+        assertEquals(List.of("Bearer old-token", "Bearer old-token"), authorizationHeadersAround(""));
+    }
+
+    /** E.g. Google credentials throw a NullPointerException when the token endpoint is unavailable. */
+    @Test
+    public void credentialRuntimeFailureFallsBackToPreviousToken() throws Exception {
+        KubernetesFactoryAdapter.TOKEN_CACHE_MILLIS = 1;
+        assertEquals(List.of("Bearer old-token", "Bearer old-token"), authorizationHeadersAround(null));
+    }
+
+    /**
+     * Makes two requests with a client authenticated by a credential holding {@code old-token}, changing the
+     * credential's token to {@code rotatedToken} in between ({@code null} makes the credential throw), and returns the Authorization header of each request.
+     */
+    private List<String> authorizationHeadersAround(String rotatedToken) throws Exception {
+        KubernetesMockServer server = new KubernetesMockServer();
+        server.init(InetAddress.getLoopbackAddress(), 0);
+        try {
+            server.expect()
+                    .get()
+                    .withPath("/api/v1/namespaces/default/pods")
+                    .andReturn(200, new PodListBuilder().build())
+                    .always();
+            RotatingTokenCredentials credentials = new RotatingTokenCredentials("rotating-token", "old-token");
+            SystemCredentialsProvider.getInstance().getCredentials().add(credentials);
+
+            KubernetesFactoryAdapter factory = new KubernetesFactoryAdapter(
+                    server.url("/"), "default", null, "rotating-token", true, 15, 5, 32, false);
+            try (KubernetesClient client = factory.createClient()) {
+                client.pods().list();
+                credentials.token = rotatedToken;
+                Thread.sleep(10); // let a 1ms token cache expire
+                client.pods().list();
+            }
+
+            RecordedRequest first = server.takeRequest();
+            RecordedRequest second = server.takeRequest();
+            return List.of(first.getHeader("Authorization"), second.getHeader("Authorization"));
+        } finally {
+            server.destroy();
+        }
+    }
+
+    /** String credentials whose secret can change, like the file backed "Kubernetes Service Account" credential. */
+    private static class RotatingTokenCredentials extends BaseStandardCredentials implements StringCredentials {
+        private volatile String token;
+
+        RotatingTokenCredentials(String id, String token) {
+            super(CredentialsScope.GLOBAL, id, null);
+            this.token = token;
+        }
+
+        @NonNull
+        @Override
+        public Secret getSecret() {
+            if (token == null) {
+                throw new IllegalStateException("token unavailable");
+            }
+            return Secret.fromString(token);
+        }
     }
 
     @Test
